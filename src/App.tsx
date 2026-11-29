@@ -24,6 +24,13 @@ import {
   Shuffle,
   X,
   CurrencyCircleDollar,
+  CloudCheck,
+  CloudArrowUp,
+  CloudSlash,
+  SignOut,
+  Key,
+  ArrowsDownUp,
+  SpinnerGap,
 } from '@phosphor-icons/react';
 import {
   CellData,
@@ -68,6 +75,18 @@ import { CellEditorModal } from './components/CellEditorModal';
 import { DayHeaderPopover } from './components/DayHeaderPopover';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { OfficialPrintView } from './components/OfficialPrintView';
+import { LoginGate } from './components/LoginGate';
+import { ChangePasscodeModal } from './components/ChangePasscodeModal';
+import {
+  clearStoredPasscode,
+  cloudGetMonth,
+  cloudGetPayRates,
+  cloudSaveMonth,
+  cloudSavePayRates,
+  getStoredPasscode,
+  isCloudConfigured,
+  verifyPasscode,
+} from './utils/cloudSync';
 
 const STORAGE_PREFIX = 'obgyn_roster_m_';
 const LAST_MONTH_KEY = 'obgyn_roster_last_ym';
@@ -121,7 +140,19 @@ function syncFixedStaffWithHolidays(roster: MonthRoster): MonthRoster {
   return { ...roster, cells: nextCells };
 }
 
-export function App() {
+type CloudSyncStatus = 'local' | 'loading' | 'saving' | 'synced' | 'error';
+
+interface AuthenticatedWorkspaceProps {
+  passcode: string;
+  onPasscodeUpdated: (next: string) => void;
+  onLogout: () => void;
+}
+
+function AuthenticatedWorkspace({
+  passcode,
+  onPasscodeUpdated,
+  onLogout,
+}: AuthenticatedWorkspaceProps) {
   const [roster, setRoster] = useState<MonthRoster>(() => {
     try {
       const last = localStorage.getItem(LAST_MONTH_KEY);
@@ -163,16 +194,74 @@ export function App() {
     tab: 'holidays' | 'staff' | 'rules' | 'ot';
   }>({ open: false, tab: 'holidays' });
 
-  const [openMenu, setOpenMenu] = useState<'gen' | 'export' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'gen' | 'export' | 'cloud' | null>(null);
   const [highlightState, setHighlightState] = useState<{
     id: string | null;
     refs: ValidationCellRef[];
   }>({ id: null, refs: [] });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const cloudEnabled = isCloudConfigured();
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(cloudEnabled ? 'loading' : 'local');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [changePassOpen, setChangePassOpen] = useState(false);
+  const cloudHydratedRef = useRef(!cloudEnabled);
+  const skipNextRosterCloudSaveRef = useRef(true);
+  const skipNextPayCloudSaveRef = useRef(true);
+  const activeMonthReqRef = useRef(0);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Auto-save PER MONTH so switching months never loses work!
+  // Initial hydration from Supabase Cloud when authenticated
+  useEffect(() => {
+    if (!cloudEnabled) return;
+    let cancelled = false;
+
+    const hydrate = async () => {
+      setSyncStatus('loading');
+      const [monthRes, payRes] = await Promise.all([
+        cloudGetMonth(passcode, roster.yearBE, roster.month),
+        cloudGetPayRates(passcode),
+      ]);
+      if (cancelled) return;
+
+      if (monthRes.invalidPasscode) {
+        onLogout();
+        return;
+      }
+
+      if (monthRes.ok && monthRes.found && monthRes.data) {
+        skipNextRosterCloudSaveRef.current = true;
+        setRoster(monthRes.data);
+        setLastSyncedAt(monthRes.updatedAt || new Date().toISOString());
+        setSyncStatus('synced');
+      } else if (monthRes.ok && !monthRes.found) {
+        // First time using Cloud for this month -> upload initial state
+        const saveRes = await cloudSaveMonth(passcode, roster);
+        if (!cancelled) {
+          setSyncStatus(saveRes.ok ? 'synced' : 'error');
+          if (saveRes.ok) setLastSyncedAt(saveRes.updatedAt || new Date().toISOString());
+        }
+      } else {
+        setSyncStatus('error');
+      }
+
+      if (payRes.ok && payRes.found && payRes.data) {
+        skipNextPayCloudSaveRef.current = true;
+        setPayRates(payRes.data);
+      }
+
+      cloudHydratedRef.current = true;
+    };
+
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cloudEnabled, passcode]);
+
+  // Auto-save PER MONTH to localStorage + debounced sync to Supabase Cloud
   useEffect(() => {
     try {
       localStorage.setItem(monthStorageKey(roster.yearBE, roster.month), JSON.stringify(roster));
@@ -180,7 +269,30 @@ export function App() {
     } catch {
       // ignore
     }
-  }, [roster]);
+
+    if (!cloudEnabled || !cloudHydratedRef.current) return;
+    if (skipNextRosterCloudSaveRef.current) {
+      skipNextRosterCloudSaveRef.current = false;
+      return;
+    }
+
+    setSyncStatus('saving');
+    const timer = window.setTimeout(async () => {
+      const res = await cloudSaveMonth(passcode, roster);
+      if (res.invalidPasscode) {
+        onLogout();
+        return;
+      }
+      if (res.ok) {
+        setSyncStatus('synced');
+        setLastSyncedAt(res.updatedAt || new Date().toISOString());
+      } else {
+        setSyncStatus('error');
+      }
+    }, 850);
+
+    return () => window.clearTimeout(timer);
+  }, [roster, cloudEnabled, passcode, onLogout]);
 
   useEffect(() => {
     try {
@@ -188,7 +300,22 @@ export function App() {
     } catch {
       // ignore
     }
-  }, [payRates]);
+
+    if (!cloudEnabled || !cloudHydratedRef.current) return;
+    if (skipNextPayCloudSaveRef.current) {
+      skipNextPayCloudSaveRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      const res = await cloudSavePayRates(passcode, payRates);
+      if (res.ok) {
+        setLastSyncedAt(new Date().toISOString());
+      }
+    }, 850);
+
+    return () => window.clearTimeout(timer);
+  }, [payRates, cloudEnabled, passcode]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -242,24 +369,105 @@ export function App() {
 
   const handleMonthYearChange = (nextMonth: number, nextYearBE: number) => {
     clearHighlight();
-    // Load previously saved month if exists (no re-generation!)
-    const saved = loadSavedMonth(nextYearBE, nextMonth);
-    if (saved) {
-      commitRoster(saved, true);
-      showToast(`เปิดตาราง ${THAI_MONTHS[nextMonth - 1]} ${nextYearBE} ที่บันทึกไว้แล้ว`);
+    const reqId = ++activeMonthReqRef.current;
+
+    const applyLocalOrNew = () => {
+      const saved = loadSavedMonth(nextYearBE, nextMonth);
+      if (saved) {
+        commitRoster(saved, true);
+        showToast(`เปิดตาราง ${THAI_MONTHS[nextMonth - 1]} ${nextYearBE} ที่บันทึกไว้แล้ว`);
+        return;
+      }
+
+      const newDays = generateDefaultThaiHolidays(nextMonth, nextYearBE);
+      const updated = syncFixedStaffWithHolidays({
+        ...roster,
+        month: nextMonth,
+        yearBE: nextYearBE,
+        days: newDays,
+        cells: {},
+      });
+      commitRoster(generateSmartRoster(updated), true);
+      showToast(`สร้างเดือนใหม่ ${THAI_MONTHS[nextMonth - 1]} ${nextYearBE} แล้ว`);
+    };
+
+    if (!cloudEnabled) {
+      applyLocalOrNew();
       return;
     }
 
-    const newDays = generateDefaultThaiHolidays(nextMonth, nextYearBE);
-    const updated = syncFixedStaffWithHolidays({
-      ...roster,
-      month: nextMonth,
-      yearBE: nextYearBE,
-      days: newDays,
-      cells: {},
+    // Check Cloud first so switching months pulls the latest shared roster across devices
+    setSyncStatus('loading');
+    cloudGetMonth(passcode, nextYearBE, nextMonth).then((res) => {
+      if (reqId !== activeMonthReqRef.current) return;
+      if (res.invalidPasscode) {
+        onLogout();
+        return;
+      }
+      if (res.ok && res.found && res.data) {
+        skipNextRosterCloudSaveRef.current = true;
+        commitRoster(res.data, true);
+        setLastSyncedAt(res.updatedAt || new Date().toISOString());
+        setSyncStatus('synced');
+        showToast(`ดึงตาราง ${THAI_MONTHS[nextMonth - 1]} ${nextYearBE} จาก Cloud แล้ว`);
+      } else {
+        applyLocalOrNew();
+        setSyncStatus(res.ok ? 'synced' : 'error');
+      }
     });
-    commitRoster(generateSmartRoster(updated), true);
-    showToast(`สร้างเดือนใหม่ ${THAI_MONTHS[nextMonth - 1]} ${nextYearBE} แล้ว`);
+  };
+
+  const handlePullFromCloud = async () => {
+    if (!cloudEnabled) return;
+    setOpenMenu(null);
+    setSyncStatus('loading');
+    const [monthRes, payRes] = await Promise.all([
+      cloudGetMonth(passcode, roster.yearBE, roster.month),
+      cloudGetPayRates(passcode),
+    ]);
+    if (monthRes.invalidPasscode) {
+      onLogout();
+      return;
+    }
+    if (monthRes.ok && monthRes.found && monthRes.data) {
+      skipNextRosterCloudSaveRef.current = true;
+      commitRoster(monthRes.data, true);
+      setLastSyncedAt(monthRes.updatedAt || new Date().toISOString());
+      setSyncStatus('synced');
+      if (payRes.ok && payRes.found && payRes.data) {
+        skipNextPayCloudSaveRef.current = true;
+        setPayRates(payRes.data);
+      }
+      showToast('ดึงข้อมูลล่าสุดจาก Cloud เรียบร้อยแล้ว');
+    } else if (monthRes.ok && !monthRes.found) {
+      setSyncStatus('synced');
+      showToast('ยังไม่มีข้อมูลเดือนนี้บน Cloud');
+    } else {
+      setSyncStatus('error');
+      showToast('ดึงข้อมูลจาก Cloud ไม่สำเร็จ');
+    }
+  };
+
+  const handlePushToCloudNow = async () => {
+    if (!cloudEnabled) return;
+    setOpenMenu(null);
+    setSyncStatus('saving');
+    const [rRes, pRes] = await Promise.all([
+      cloudSaveMonth(passcode, roster),
+      cloudSavePayRates(passcode, payRates),
+    ]);
+    if (rRes.invalidPasscode) {
+      onLogout();
+      return;
+    }
+    if (rRes.ok && pRes.ok) {
+      setSyncStatus('synced');
+      setLastSyncedAt(rRes.updatedAt || new Date().toISOString());
+      showToast('บันทึกข้อมูลขึ้น Cloud เรียบร้อยแล้ว');
+    } else {
+      setSyncStatus('error');
+      showToast('บันทึกขึ้น Cloud ไม่สำเร็จ');
+    }
   };
 
   const handleTogglePublicHoliday = (day: number, isHoliday: boolean, name?: string) => {
@@ -696,6 +904,113 @@ export function App() {
                     >
                       <DownloadSimple size={14} weight="bold" />
                       สำรองไฟล์ .json
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Cloud Sync & Security Menu */}
+              <div className="relative" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu(openMenu === 'cloud' ? null : 'cloud')}
+                  title={
+                    cloudEnabled
+                      ? lastSyncedAt
+                        ? `ซิงก์ Cloud ล่าสุด ${new Date(lastSyncedAt).toLocaleTimeString('th-TH')}`
+                        : 'ซิงก์ข้อมูลบน Cloud (Supabase)'
+                      : 'โหมดเครื่องนี้ / ล็อกหน้าจอ'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                    syncStatus === 'synced'
+                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                      : syncStatus === 'saving' || syncStatus === 'loading'
+                        ? 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200'
+                        : syncStatus === 'error'
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                          : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                  }`}
+                >
+                  {syncStatus === 'saving' || syncStatus === 'loading' ? (
+                    <SpinnerGap size={14} className="animate-spin" />
+                  ) : syncStatus === 'synced' ? (
+                    <CloudCheck size={15} weight="duotone" />
+                  ) : syncStatus === 'error' ? (
+                    <CloudSlash size={15} weight="duotone" />
+                  ) : (
+                    <CloudArrowUp size={15} weight="duotone" />
+                  )}
+                  <span className="hidden lg:inline">
+                    {syncStatus === 'loading'
+                      ? 'โหลด...'
+                      : syncStatus === 'saving'
+                        ? 'บันทึก...'
+                        : syncStatus === 'synced'
+                          ? 'Cloud'
+                          : syncStatus === 'error'
+                            ? 'ออฟไลน์'
+                            : 'เครื่องนี้'}
+                  </span>
+                </button>
+
+                {openMenu === 'cloud' && (
+                  <div className="absolute right-0 top-full mt-1.5 w-60 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-40 text-xs">
+                    <div className="px-2.5 py-1.5 border-b border-slate-100 mb-1">
+                      <div className="font-bold text-slate-800">
+                        {cloudEnabled ? 'Supabase Cloud Sync' : 'โหมดเครื่องนี้ (Local)'}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {cloudEnabled
+                          ? lastSyncedAt
+                            ? `อัปเดตล่าสุด ${new Date(lastSyncedAt).toLocaleTimeString('th-TH')}`
+                            : 'เชื่อมต่อ Cloud พร้อมซิงก์ข้ามเครื่อง'
+                          : 'ยังไม่ได้ตั้งค่า VITE_SUPABASE_URL'}
+                      </div>
+                    </div>
+
+                    {cloudEnabled && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handlePullFromCloud}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-sky-50 text-sky-800 font-semibold cursor-pointer"
+                        >
+                          <ArrowsDownUp size={14} weight="bold" className="text-sky-600" />
+                          ดึงข้อมูลล่าสุดจาก Cloud
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handlePushToCloudNow}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-emerald-50 text-emerald-800 font-semibold cursor-pointer"
+                        >
+                          <CloudArrowUp size={14} weight="duotone" className="text-emerald-600" />
+                          บันทึกขึ้น Cloud ทันที
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setChangePassOpen(true);
+                          }}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-indigo-50 text-slate-700 font-semibold cursor-pointer"
+                        >
+                          <Key size={14} weight="duotone" className="text-indigo-600" />
+                          เปลี่ยนรหัสผ่านหอผู้ป่วย
+                        </button>
+                        <div className="my-1 border-t border-slate-100" />
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onLogout();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-rose-50 text-rose-600 font-semibold cursor-pointer"
+                    >
+                      <SignOut size={14} weight="bold" />
+                      ล็อกหน้าจอ / ออกจากระบบ
                     </button>
                   </div>
                 )}
@@ -1164,6 +1479,17 @@ export function App() {
           />
         )}
 
+        {changePassOpen && (
+          <ChangePasscodeModal
+            currentPasscode={passcode}
+            onClose={() => setChangePassOpen(false)}
+            onPasscodeChanged={(newPass) => {
+              onPasscodeUpdated(newPass);
+              showToast('เปลี่ยนรหัสผ่านหอผู้ป่วยเรียบร้อยแล้ว');
+            }}
+          />
+        )}
+
         {/* Toast */}
         {toastMsg && (
           <div className="fixed bottom-4 right-4 z-50 bg-slate-900 text-white px-3.5 py-2 rounded-lg shadow-lg text-xs font-semibold flex items-center gap-2">
@@ -1176,6 +1502,60 @@ export function App() {
       {/* Print-Only Official Form */}
       <OfficialPrintView roster={roster} />
     </div>
+  );
+}
+
+export function App() {
+  const [passcode, setPasscode] = useState<string | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const saved = getStoredPasscode();
+    if (!saved) {
+      setCheckingSession(false);
+      return;
+    }
+
+    verifyPasscode(saved).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setPasscode(saved);
+      } else {
+        clearStoredPasscode();
+      }
+      setCheckingSession(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleLogout = () => {
+    clearStoredPasscode();
+    setPasscode(null);
+  };
+
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-2 text-slate-600 text-sm">
+        <SpinnerGap size={28} className="animate-spin text-indigo-600" />
+        <span className="font-medium">กำลังตรวจสอบสิทธิ์การเข้าใช้งาน...</span>
+      </div>
+    );
+  }
+
+  if (!passcode) {
+    return <LoginGate onAuthenticated={(p) => setPasscode(p)} />;
+  }
+
+  return (
+    <AuthenticatedWorkspace
+      passcode={passcode}
+      onPasscodeUpdated={(next) => setPasscode(next)}
+      onLogout={handleLogout}
+    />
   );
 }
 
